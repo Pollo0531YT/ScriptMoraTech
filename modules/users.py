@@ -11,7 +11,7 @@ from pathlib import Path
 
 from modules.common import Color, PROTOCOLS_FILE, clear_screen, print_banner, print_line
 import moratech
-from modules import autostart
+from modules import autostart, ssh_banner
 
 CONFIG_DIR = Path.home() / '.moratech'
 TOKEN_CONFIG_FILE = CONFIG_DIR / 'token_config.json'
@@ -392,7 +392,10 @@ def ejecutar_borrado_fisico(username):
             except Exception:
                 pass
             return False, f"Error guardando JSON: {str(e)}"
-        
+
+        # Quitar su banner SSH (no bloquea si falla)
+        ssh_banner.sync_banners()
+
         return True, "Usuario eliminado completamente"
         
     except Exception as e:
@@ -976,7 +979,10 @@ def sincronizar_usuario(username, password=None, dias=None, operacion='crear', u
             except Exception:
                 pass
             return False, f"Error guardando JSON: {str(e)}", None
-        
+
+        # Banner SSH con la fecha de vencimiento (no bloquea si falla)
+        ssh_banner.sync_banners()
+
         # ==================== RETORNO EXITOSO ====================
         mensaje = {
             'crear': 'Usuario creado correctamente',
