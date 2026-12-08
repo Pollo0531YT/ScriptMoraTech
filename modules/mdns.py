@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Instalador/gestor MasterDNS (SlowDNS mejorado) para MoraTech.
+- Descarga el binario server (release oficial, estático) + server_config.toml base.
+- Escribe encrypt_key.txt con una CLAVE FIJA compartida (misma filosofía que slowdns:
+  una sola clave baked-in para que la app la hardcodee). DATA_ENCRYPTION_METHOD=1 (XOR).
+- Crea systemd unit (bindea UDP :53 directo; NO usa iptables, así que al detener
+  no deja leftovers que rompan nada).
+- Reusa la delegación DNS (A + NS) que ya tienes para SlowDNS.
+
+OJO: MasterDNS y SlowDNS NO pueden correr a la vez en el MISMO :53 de la MISMA VPS.
+Detén SlowDNS (su stop ya limpia sus iptables) antes de levantar MasterDNS aquí.
+"""
+import os
+import sys
+import subprocess
+import shutil
+import json
+import time
+from pathlib import Path
+
+from modules.common import Color, print_line, print_banner, clear_screen
+
+MDNS_DIR = "/etc/masterdns"
+SERVER_BIN = f"{MDNS_DIR}/mdns-server"
+CONFIG_FILE = f"{MDNS_DIR}/server_config.toml"
+KEY_FILE = f"{MDNS_DIR}/encrypt_key.txt"
+INFO_FILE = f"{MDNS_DIR}/mora_conf.json"
+UNIT_PATH = "/etc/systemd/system/mdns-server.service"
+
+# Clave FIJA compartida (misma que slowdns: primeros 32 hex de MASTER_PRIV).
+# La app/GEN debe usar EXACTAMENTE esta como ENCRYPTION_KEY (mdnsKey).
+MASTER_KEY = "b17a4ce4c0e8cc54e33ee70b5e5a11c1"
+ENC_METHOD = "1"  # 0=None,1=XOR,2=ChaCha20,3=AES128,4=AES192,5=AES256
+
+# Release oficial (binario estático, portable)
+SERVER_URL = "https://github.com/masterking32/MasterDnsVPN/releases/latest/download/MasterDnsVPN_Server_Linux_AMD64.zip"
+
+
+def run(cmd, capture=False, check=False):
+    if capture:
+        return subprocess.run(cmd, capture_output=True, text=True, check=check)
+    return subprocess.run(cmd, check=check)
+
+
+def ensure_root():
+    if os.geteuid() != 0:
+        print("Ejecuta este script con sudo/root.")
+        sys.exit(1)
+
+
+def ensure_dirs():
+    os.makedirs(MDNS_DIR, exist_ok=True)
+    os.chmod(MDNS_DIR, 0o700)
+
+
+def apt_install(pkgs):
+    env = os.environ.copy()
+    env["DEBIAN_FRONTEND"] = "noninteractive"
+    try:
+        subprocess.run(["apt-get", "update", "-y"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, env=env)
+        subprocess.run(["apt-get", "install", "-y"] + pkgs, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, env=env)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def _port53_owner():
+    """Devuelve el proceso que escucha UDP :53 público (0.0.0.0/::), o '' si libre.
+    Ignora el stub de systemd-resolved en 127.0.0.53 (loopback, no estorba)."""
+    r = run(["bash", "-c", "ss -lunp 2>/dev/null | grep ':53 ' || true"], capture=True)
+    out = getattr(r, "stdout", "") or ""
+    for line in out.splitlines():
+        if "127.0.0.53" in line:
+            continue  # stub loopback, no ocupa 0.0.0.0:53
+        if ":53 " in line:
+            return line.strip()
+    return ""
+
+
+def liberar_puerto53():
+    """Si systemd-resolved ocupa el :53 público, desactiva su DNSStubListener."""
+    owner = _port53_owner()
+    if not owner:
+        return True
+    print(f"  {Color.YELLOW}:53 ocupado por:{Color.END} {owner}")
+    if "systemd-resolve" in owner:
+        print(f"  {Color.YELLOW}Desactivando DNSStubListener de systemd-resolved...{Color.END}")
+        try:
+            conf = "/etc/systemd/resolved.conf"
+            txt = ""
+            if os.path.exists(conf):
+                with open(conf) as f:
+                    txt = f.read()
+            if "DNSStubListener=no" not in txt:
+                with open(conf, "a") as f:
+                    f.write("\n[Resolve]\nDNSStubListener=no\n")
+            run(["systemctl", "restart", "systemd-resolved"], capture=True)
+            time.sleep(1)
+        except Exception as e:
+            print(f"  {Color.RED}No se pudo ajustar systemd-resolved: {e}{Color.END}")
+            return False
+    owner2 = _port53_owner()
+    if owner2:
+        print(f"  {Color.RED}:53 sigue ocupado por: {owner2}. Libéralo manualmente.{Color.END}")
+        return False
+    return True
+
+
+def download_and_extract():
+    tmpzip = f"{MDNS_DIR}/srv.zip"
+    tmpdir = f"{MDNS_DIR}/_dl"
+    if os.path.exists(tmpdir):
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    os.makedirs(tmpdir, exist_ok=True)
+    # descargar
+    if shutil.which("curl"):
+        r = run(["curl", "-fsSL", "-o", tmpzip, SERVER_URL], capture=True)
+    else:
+        r = run(["wget", "-q", "-O", tmpzip, SERVER_URL], capture=True)
+    if getattr(r, "returncode", 1) != 0 or not os.path.exists(tmpzip) or os.path.getsize(tmpzip) == 0:
+        return False
+    # extraer
+    run(["unzip", "-oq", tmpzip, "-d", tmpdir], capture=True)
+    # localizar binario (ejecutable con 'Server' en el nombre) y el toml base
+    binfound = None
+    tomlfound = None
+    for name in os.listdir(tmpdir):
+        full = os.path.join(tmpdir, name)
+        if not os.path.isfile(full):
+            continue
+        if name.endswith(".toml"):
+            tomlfound = full
+        elif "Server" in name or "MasterDns" in name:
+            binfound = full
+    if not binfound:
+        return False
+    shutil.move(binfound, SERVER_BIN)
+    os.chmod(SERVER_BIN, 0o755)
+    if tomlfound and not os.path.exists(CONFIG_FILE):
+        shutil.move(tomlfound, CONFIG_FILE)
+    # limpieza
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    if os.path.exists(tmpzip):
+        os.unlink(tmpzip)
+    return True
+
+
+def write_key(key):
+    with open(KEY_FILE, "w") as f:
+        f.write(key.strip())  # sin salto de línea (formato del binario)
+    os.chmod(KEY_FILE, 0o600)
+
+
+def save_info(domain, method, key):
+    with open(INFO_FILE, "w") as f:
+        json.dump({"domain": domain, "method": method, "key": key}, f, indent=2)
+    os.chmod(INFO_FILE, 0o600)
+
+
+def create_systemd_unit(domain, method):
+    unit = f"""[Unit]
+Description=MasterDNS Server By MoraTech
+After=network.target
+
+[Service]
+Type=simple
+User=root
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart={SERVER_BIN} -config {CONFIG_FILE} -domain {domain} -encryption-key-file {KEY_FILE} -data-encryption-method {method} -udp-port 53 -protocol-type SOCKS5
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"""
+    with open(UNIT_PATH, "w") as f:
+        f.write(unit)
+    os.chmod(UNIT_PATH, 0o644)
+    run(["systemctl", "daemon-reload"])
+
+
+def enable_and_start():
+    run(["systemctl", "enable", "--now", "mdns-server"], capture=True)
+    time.sleep(1)
+    s = run(["systemctl", "is-active", "mdns-server"], capture=True)
+    return getattr(s, "stdout", "").strip() == "active"
+
+
+# -----------------------------
+# INSTALL
+# -----------------------------
+def install_flow():
+    ensure_root()
+    ensure_dirs()
+    clear_screen()
+    print(f"{Color.CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{Color.END}")
+    print(f"{Color.CYAN} INSTALANDO MASTERDNS (MoraTech){Color.END}")
+    print(f"{Color.CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{Color.END}\n")
+    print(f" {Color.YELLOW}Nota:{Color.END} usa el MISMO dominio delegado (A+NS) que SlowDNS.")
+    print(f" {Color.YELLOW}MasterDNS y SlowDNS NO conviven en el :53 de esta VPS.{Color.END}\n")
+
+    domain = input(f" {Color.GREEN}Dominio del túnel (= DOMAIN, ej: v.tudominio.com): {Color.END}").strip()
+    if not domain:
+        print(f"\n {Color.RED}✗ Dominio vacío. Abortando.{Color.END}")
+        input("\n Presiona Enter...")
+        return
+
+    print(f"\n {Color.YELLOW}1) Dependencias...{Color.END}")
+    if apt_install(["curl", "wget", "unzip"]):
+        print(f"  {Color.GREEN}✓ OK{Color.END}")
+    else:
+        print(f"  {Color.RED}✗ Error instalando dependencias{Color.END}")
+        input("\n Presiona Enter...")
+        return
+
+    print(f"\n {Color.YELLOW}2) Liberando puerto 53...{Color.END}")
+    if not liberar_puerto53():
+        input("\n Presiona Enter...")
+        return
+    print(f"  {Color.GREEN}✓ :53 disponible{Color.END}")
+
+    print(f"\n {Color.YELLOW}3) Descargando server MasterDNS...{Color.END}")
+    if not download_and_extract():
+        print(f"  {Color.RED}✗ Falló la descarga del server. Abortando.{Color.END}")
+        input("\n Presiona Enter...")
+        return
+    print(f"  {Color.GREEN}✓ Binario y config listos{Color.END}")
+
+    print(f"\n {Color.YELLOW}4) Escribiendo clave fija compartida...{Color.END}")
+    write_key(MASTER_KEY)
+    save_info(domain, ENC_METHOD, MASTER_KEY)
+    print(f"  {Color.GREEN}✓ Key escrita{Color.END}")
+
+    print(f"\n {Color.YELLOW}5) Creando servicio systemd...{Color.END}")
+    try:
+        create_systemd_unit(domain, ENC_METHOD)
+        print(f"  {Color.GREEN}✓ Unit creada{Color.END}")
+    except Exception as e:
+        print(f"  {Color.RED}✗ Error creando unit: {e}{Color.END}")
+        input("\n Presiona Enter...")
+        return
+
+    print(f"\n {Color.YELLOW}6) Activando servicio...{Color.END}")
+    if enable_and_start():
+        print(f"  {Color.GREEN}✓ MasterDNS activo{Color.END}")
+    else:
+        print(f"  {Color.RED}✗ El servicio NO arrancó. Revisa: journalctl -u mdns-server -n 100 --no-pager{Color.END}")
+
+    print_line()
+    print(f" {Color.CYAN}DATOS PARA EL GENERADOR (GEN):{Color.END}")
+    print(f"   {Color.CYAN}ServerIP flag:{Color.END} {Color.GREEN}mdns{Color.END}")
+    print(f"   {Color.CYAN}mdnsDomains :{Color.END} {Color.GREEN}{domain}{Color.END}")
+    print(f"   {Color.CYAN}mdnsKey     :{Color.END} {Color.GREEN}{MASTER_KEY}{Color.END}")
+    print(f"   {Color.CYAN}mdnsEncMethod:{Color.END} {Color.GREEN}{ENC_METHOD}{Color.END} (XOR)")
+    print(f"   {Color.CYAN}mdnsResolvers:{Color.END} {Color.GREEN}(vacío = pool por defecto; o el DNS del operador){Color.END}")
+    print_line()
+    input("\n Presiona Enter...")
+
+
+# -----------------------------
+# STOP / UNINSTALL
+# -----------------------------
+def stop_flow():
+    ensure_root()
+    run(["systemctl", "stop", "mdns-server"], capture=True)
+    run(["systemctl", "disable", "mdns-server"], capture=True)
+    run(["pkill", "-f", "mdns-server"], capture=True)
+    # MasterDNS no añade iptables (bindea :53 directo) -> no hay reglas que limpiar.
+    print(f"\n {Color.GREEN}✓ MasterDNS detenido. (No deja iptables; :53 queda libre.){Color.END}")
+
+
+def uninstall_flow():
+    ensure_root()
+    run(["systemctl", "stop", "mdns-server"], capture=True)
+    run(["systemctl", "disable", "mdns-server"], capture=True)
+    run(["pkill", "-f", "mdns-server"], capture=True)
+    removed = []
+    for p in [SERVER_BIN, CONFIG_FILE, KEY_FILE, INFO_FILE, UNIT_PATH]:
+        try:
+            if p and os.path.exists(p):
+                os.unlink(p)
+                removed.append(p)
+        except Exception:
+            pass
+    run(["systemctl", "daemon-reload"], capture=True)
+    if removed:
+        print(f"\n {Color.GREEN}✓ Eliminados:{Color.END}")
+        for r in removed:
+            print(f"   - {r}")
+    print(f"\n {Color.GREEN}Desinstalación completada.{Color.END}")
+
+
+# -----------------------------
+# MENU
+# -----------------------------
+def menu_mdns():
+    while True:
+        try:
+            clear_screen()
+            print(f"{Color.CYAN}+------------------ MASTERDNS (MoraTech) ------------------+{Color.END}")
+            try:
+                s = run(["systemctl", "is-active", "mdns-server"], capture=True)
+                active = getattr(s, "stdout", "").strip() == "active"
+            except Exception:
+                active = False
+            status_txt = f"{Color.GREEN}ACTIVO{Color.END}" if active else f"{Color.RED}INACTIVO{Color.END}"
+            print(f" {Color.YELLOW}Estado:{Color.END} {status_txt}")
+            print_line()
+            print(f" {Color.GREEN}1.{Color.END} Instalar / Iniciar")
+            print(f" {Color.GREEN}2.{Color.END} Detener")
+            print(f" {Color.GREEN}3.{Color.END} Info (datos para el GEN)")
+            print(f" {Color.GREEN}4.{Color.END} Ver logs")
+            print(f" {Color.GREEN}5.{Color.END} Desinstalar")
+            print(f" {Color.GREEN}0.{Color.END} Volver")
+            print_line()
+            choice = input(f"\n{Color.CYAN}► Selecciona: {Color.END}").strip()
+
+            if choice == "1":
+                install_flow()
+            elif choice == "2":
+                stop_flow()
+                input(f"\n{Color.CYAN}Presiona Enter...{Color.END}")
+            elif choice == "3":
+                info = {"domain": "No configurado", "method": ENC_METHOD, "key": MASTER_KEY}
+                if os.path.exists(INFO_FILE):
+                    try:
+                        with open(INFO_FILE) as f:
+                            info = json.load(f)
+                    except Exception:
+                        pass
+                print_line()
+                print(f" {Color.CYAN}ServerIP flag :{Color.END} {Color.GREEN}mdns{Color.END}")
+                print(f" {Color.CYAN}mdnsDomains  :{Color.END} {Color.GREEN}{info.get('domain')}{Color.END}")
+                print(f" {Color.CYAN}mdnsKey      :{Color.END} {Color.YELLOW}{info.get('key')}{Color.END}")
+                print(f" {Color.CYAN}mdnsEncMethod:{Color.END} {Color.GREEN}{info.get('method')}{Color.END}")
+                input(f"\n{Color.CYAN}Presiona Enter para volver...{Color.END}")
+            elif choice == "4":
+                if os.path.exists(UNIT_PATH):
+                    print(f"\n {Color.YELLOW}journalctl -u mdns-server (nuevas, Ctrl+C para salir){Color.END}\n")
+                    try:
+                        run(["bash", "-c", "journalctl -u mdns-server -n 0 --no-pager -f --since \"now\""])
+                    except KeyboardInterrupt:
+                        pass
+                else:
+                    print(f"\n {Color.RED}No hay servicio instalado.{Color.END}")
+                    input(f"\n{Color.CYAN}Presiona Enter...{Color.END}")
+            elif choice == "5":
+                confirm = input(f"{Color.YELLOW}¿Eliminar todo (binario, key, unit)? (s/N): {Color.END}").strip().lower()
+                if confirm == "s":
+                    uninstall_flow()
+                    input(f"\n{Color.CYAN}Hecho. Presiona Enter...{Color.END}")
+                else:
+                    print(f"{Color.YELLOW}Cancelado.{Color.END}")
+                    time.sleep(0.6)
+            elif choice == "0":
+                break
+            else:
+                print(f"\n{Color.RED}Opción inválida{Color.END}")
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            break

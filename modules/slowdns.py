@@ -173,6 +173,28 @@ def apply_iptables():
         run(["iptables", "-t", "nat", "-A", "PREROUTING", "-p", "udp", "--dport", "53", "-j", "REDIRECT", "--to-ports", "5300"])
 
 
+def remove_iptables():
+    """Quita EXACTAMENTE las reglas que apply_iptables() añadió (todas sus copias).
+    Lo crítico: el REDIRECT nat 53->5300, que si queda secuestra el :53 y rompe
+    cualquier otro servicio DNS (MasterDNS). Las reglas genéricas de loopback
+    (-i lo / -o lo ACCEPT) NO se tocan (son estándar y quitarlas puede cortar red)."""
+    # 1) REDIRECT nat 53 -> 5300 (quitar TODAS las copias)
+    redirect = ["-t", "nat", "PREROUTING", "-p", "udp", "--dport", "53",
+                "-j", "REDIRECT", "--to-ports", "5300"]
+    for _ in range(20):
+        chk = run(["iptables"] + redirect[:2] + ["-C"] + redirect[2:], capture=True)
+        if getattr(chk, "returncode", 1) != 0:
+            break
+        run(["iptables"] + redirect[:2] + ["-D"] + redirect[2:], capture=True)
+    # 2) ACCEPT 5300/udp (quitar TODAS las copias)
+    accept5300 = ["INPUT", "-p", "udp", "--dport", "5300", "-j", "ACCEPT"]
+    for _ in range(20):
+        chk = run(["iptables", "-C"] + accept5300, capture=True)
+        if getattr(chk, "returncode", 1) != 0:
+            break
+        run(["iptables", "-D"] + accept5300, capture=True)
+
+
 def enable_and_start_services():
     run(["systemctl", "enable", "--now", "server-sldns"], capture=True)
     run(["systemctl", "enable", "--now", "client-sldns"], capture=True)
@@ -298,7 +320,12 @@ def stop_flow():
     run(["systemctl", "disable", "client-sldns"], capture=True)
     run(["pkill", "-f", "sldns-server"], capture=True)
     run(["pkill", "-f", "sldns-client"], capture=True)
-    print(f"\n {Color.GREEN}✓ Servicios slowdns detenidos.{Color.END}")
+    # Quitar las reglas iptables (libera :53; no deja leftovers que rompan MasterDNS)
+    try:
+        remove_iptables()
+        print(f"\n {Color.GREEN}✓ Servicios slowdns detenidos y reglas iptables limpiadas (:53 libre).{Color.END}")
+    except Exception as e:
+        print(f"\n {Color.YELLOW}✓ Servicios detenidos, pero error limpiando iptables: {e}{Color.END}")
 
 def _unit_belongs_to_moratech(unit_path):
     """Devuelve True si la unit parece ser la creada por nosotros."""
@@ -322,6 +349,12 @@ def uninstall_flow():
     # matar procesos si quedan
     run(["pkill", "-f", "sldns-server"], capture=True)
     run(["pkill", "-f", "sldns-client"], capture=True)
+
+    # quitar reglas iptables (crítico: el REDIRECT 53->5300 que secuestra el :53)
+    try:
+        remove_iptables()
+    except Exception:
+        pass
 
     # lista de ficheros que queremos eliminar (solo nuestros paths)
     targets = [SERVER_BIN, CLIENT_BIN, KEY_FILE, PUB_FILE, CONFIG_FILE, LOG_FILE]
