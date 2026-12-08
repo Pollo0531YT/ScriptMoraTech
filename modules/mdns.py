@@ -236,12 +236,20 @@ def install_flow():
         return
 
     print(f"\n {Color.YELLOW}1) Dependencias...{Color.END}")
-    if apt_install(["curl", "wget", "unzip"]):
-        print(f"  {Color.GREEN}✓ OK{Color.END}")
+    need = [p for p in ("curl", "wget", "unzip") if not shutil.which(p)]
+    if not need:
+        print(f"  {Color.GREEN}✓ Ya presentes (curl/wget/unzip){Color.END}")
+    elif apt_install(need):
+        print(f"  {Color.GREEN}✓ Instaladas{Color.END}")
     else:
-        print(f"  {Color.RED}✗ Error instalando dependencias{Color.END}")
-        input("\n Presiona Enter...")
-        return
+        # apt puede estar bloqueado por otro proceso; si lo esencial ya está, seguimos.
+        still = [p for p in need if not shutil.which(p)]
+        if not still:
+            print(f"  {Color.GREEN}✓ Presentes (apt ocupado, pero no hacían falta){Color.END}")
+        else:
+            print(f"  {Color.RED}✗ Faltan: {', '.join(still)} (apt ocupado/bloqueado). Instálalas y reintenta.{Color.END}")
+            input("\n Presiona Enter...")
+            return
 
     print(f"\n {Color.YELLOW}2) Verificando puerto 53...{Color.END}")
     udp_host = detect_public_ip()
