@@ -66,6 +66,26 @@ def apt_install(pkgs):
         return False
 
 
+def detect_public_ip():
+    """IP pública/primaria de salida (para bindear MasterDNS SOLO ahí y no chocar
+    con el stub de systemd-resolved en 127.0.0.53)."""
+    try:
+        r = run(["bash", "-c", "ip -4 route get 1.1.1.1 2>/dev/null | grep -oP 'src \\K\\S+' | head -1"], capture=True)
+        ip = (getattr(r, "stdout", "") or "").strip()
+        if ip:
+            return ip
+    except Exception:
+        pass
+    try:
+        r = run(["bash", "-c", "hostname -I 2>/dev/null | awk '{print $1}'"], capture=True)
+        ip = (getattr(r, "stdout", "") or "").strip()
+        if ip:
+            return ip
+    except Exception:
+        pass
+    return ""
+
+
 def _port53_owner():
     """Devuelve el proceso que escucha UDP :53 público (0.0.0.0/::), o '' si libre.
     Ignora el stub de systemd-resolved en 127.0.0.53 (loopback, no estorba)."""
@@ -153,13 +173,19 @@ def write_key(key):
     os.chmod(KEY_FILE, 0o600)
 
 
-def save_info(domain, method, key):
+def save_info(domain, method, key, udp_host):
     with open(INFO_FILE, "w") as f:
-        json.dump({"domain": domain, "method": method, "key": key}, f, indent=2)
+        json.dump({"domain": domain, "method": method, "key": key, "udp_host": udp_host}, f, indent=2)
     os.chmod(INFO_FILE, 0o600)
 
 
-def create_systemd_unit(domain, method):
+def create_systemd_unit(domain, method, udp_host):
+    # Bindea SOLO la IP pública si se detectó (evita chocar con 127.0.0.53 del stub
+    # de systemd-resolved). Sin IP detectada -> bind 0.0.0.0 (requeriría liberar stub).
+    host_flag = f" -udp-host {udp_host}" if udp_host else ""
+    execstart = (f"{SERVER_BIN} -config {CONFIG_FILE} -domain {domain} "
+                 f"-encryption-key-file {KEY_FILE} -data-encryption-method {method}"
+                 f"{host_flag} -udp-port 53 -protocol-type SOCKS5")
     unit = f"""[Unit]
 Description=MasterDNS Server By MoraTech
 After=network.target
@@ -170,7 +196,7 @@ User=root
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
-ExecStart={SERVER_BIN} -config {CONFIG_FILE} -domain {domain} -encryption-key-file {KEY_FILE} -data-encryption-method {method} -udp-port 53 -protocol-type SOCKS5
+ExecStart={execstart}
 Restart=on-failure
 RestartSec=3
 
@@ -217,7 +243,12 @@ def install_flow():
         input("\n Presiona Enter...")
         return
 
-    print(f"\n {Color.YELLOW}2) Liberando puerto 53...{Color.END}")
+    print(f"\n {Color.YELLOW}2) Verificando puerto 53...{Color.END}")
+    udp_host = detect_public_ip()
+    if udp_host:
+        print(f"  {Color.GREEN}✓ Bindeará solo la IP pública {udp_host} (no toca el stub 127.0.0.53){Color.END}")
+    else:
+        print(f"  {Color.YELLOW}No se detectó IP pública; se usará 0.0.0.0 (puede requerir liberar el stub).{Color.END}")
     if not liberar_puerto53():
         input("\n Presiona Enter...")
         return
@@ -232,12 +263,12 @@ def install_flow():
 
     print(f"\n {Color.YELLOW}4) Escribiendo clave fija compartida...{Color.END}")
     write_key(MASTER_KEY)
-    save_info(domain, ENC_METHOD, MASTER_KEY)
+    save_info(domain, ENC_METHOD, MASTER_KEY, udp_host)
     print(f"  {Color.GREEN}✓ Key escrita{Color.END}")
 
     print(f"\n {Color.YELLOW}5) Creando servicio systemd...{Color.END}")
     try:
-        create_systemd_unit(domain, ENC_METHOD)
+        create_systemd_unit(domain, ENC_METHOD, udp_host)
         print(f"  {Color.GREEN}✓ Unit creada{Color.END}")
     except Exception as e:
         print(f"  {Color.RED}✗ Error creando unit: {e}{Color.END}")
