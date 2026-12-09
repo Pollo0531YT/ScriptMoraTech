@@ -14,7 +14,7 @@ import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from modules import common, extras, users as users_module, ssl_protocol, phyton, badvpn, v2ray, slowdns, autostart, ssh_banner, hysteria, mdns
+from modules import common, extras, users as users_module, ssl_protocol, phyton, badvpn, v2ray, slowdns, autostart, ssh_banner, hysteria, mdns, zivpn
 
 # Colores para terminal
 class Color:
@@ -332,16 +332,17 @@ def protocols_menu():
         print(f"{Color.GREEN}4.{Color.END} ➮ SlowDNS")
         print(f"{Color.GREEN}5.{Color.END} ➮ HYSTERIA (UDP v1/v2)")
         print(f"{Color.GREEN}6.{Color.END} ➮ MASTERDNS (SlowDNS mejorado)")
+        print(f"{Color.GREEN}7.{Color.END} ➮ ZIVPN (UDP)")
 
         print_line()
         print(f" {Color.CYAN}HERRAMIENTAS Y SERVICIOS{Color.END}")
         print_line()
 
-        print(f"{Color.GREEN}7.{Color.END} ➮ BadVPN")
-        print(f"{Color.GREEN}8.{Color.END} ➮ EXTRAS")
+        print(f"{Color.GREEN}8.{Color.END} ➮ BadVPN")
+        print(f"{Color.GREEN}9.{Color.END} ➮ EXTRAS")
 
         print_line()
-        print(f"{Color.GREEN}9.{Color.END} ➮ AUTOSTART (reinicio VPS)")
+        print(f"{Color.GREEN}10.{Color.END} ➮ AUTOSTART (reinicio VPS)")
 
         print_line()
         print(f"{Color.GREEN}0.{Color.END} Volver")
@@ -360,10 +361,12 @@ def protocols_menu():
         elif choice == '6':
             mdns.menu_mdns()
         elif choice == '7':
-            badvpn.menu_badvpn()
+            zivpn.menu_zivpn()
         elif choice == '8':
-            extras.menu_extras()
+            badvpn.menu_badvpn()
         elif choice == '9':
+            extras.menu_extras()
+        elif choice == '10':
             autostart.menu_autostart()
         elif choice == '0':
             break
