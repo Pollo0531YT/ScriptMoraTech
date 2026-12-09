@@ -167,6 +167,49 @@ def download_and_extract():
     return True
 
 
+# Topes que el server permite al cliente -> los dejamos al MÁXIMO para que el
+# server nunca sea el cuello de botella (el cliente pide dentro de estos topes).
+SERVER_MAX_TUNING = {
+    "MAX_ALLOWED_CLIENT_ARQ_WINDOW_SIZE": "8000",
+    "MAX_ALLOWED_CLIENT_DOWNLOAD_MTU": "4096",
+    "MAX_ALLOWED_CLIENT_UPLOAD_MTU": "150",
+    "MAX_ALLOWED_CLIENT_PACKET_DUPLICATION_COUNT": "5",
+    "MAX_ALLOWED_CLIENT_SETUP_PACKET_DUPLICATION_COUNT": "6",
+    "MAX_ALLOWED_CLIENT_PACKETS_PER_BATCH": "20",
+    "MAX_ALLOWED_CLIENT_RX_TX_WORKERS": "255",
+    "MAX_PACKETS_PER_BATCH": "20",
+}
+
+
+def tune_server_config_max():
+    """Reescribe (o agrega) en server_config.toml los topes al máximo permitido.
+    Idempotente: reemplaza la línea si existe, la agrega si falta. No toca el
+    resto del config (dominio/encriptación van por flags del systemd)."""
+    import re
+    if not os.path.exists(CONFIG_FILE):
+        return False
+    with open(CONFIG_FILE) as f:
+        lines = f.readlines()
+    seen = set()
+    out = []
+    for ln in lines:
+        m = re.match(r'\s*([A-Z0-9_]+)\s*=', ln)
+        if m and m.group(1) in SERVER_MAX_TUNING:
+            key = m.group(1)
+            out.append(f"{key} = {SERVER_MAX_TUNING[key]}\n")
+            seen.add(key)
+        else:
+            out.append(ln)
+    missing = [k for k in SERVER_MAX_TUNING if k not in seen]
+    if missing:
+        out.append("\n# Tuning MoraTech: topes al máximo\n")
+        for k in missing:
+            out.append(f"{k} = {SERVER_MAX_TUNING[k]}\n")
+    with open(CONFIG_FILE, "w") as f:
+        f.writelines(out)
+    return True
+
+
 def write_key(key):
     with open(KEY_FILE, "w") as f:
         f.write(key.strip())  # sin salto de línea (formato del binario)
@@ -307,6 +350,10 @@ def install_flow():
         input("\n Presiona Enter...")
         return
     print(f"  {Color.GREEN}✓ Binario y config listos{Color.END}")
+
+    # Dejar los topes del server al MÁXIMO (el cliente pide dentro de estos).
+    if tune_server_config_max():
+        print(f"  {Color.GREEN}✓ Topes del server al máximo (ARQ 8000, DL 4096, UP 150, batch 20){Color.END}")
 
     print(f"\n {Color.YELLOW}4) Escribiendo clave fija compartida...{Color.END}")
     write_key(MASTER_KEY)
