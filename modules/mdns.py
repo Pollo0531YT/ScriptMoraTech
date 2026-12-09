@@ -273,6 +273,25 @@ def enable_and_start():
     return getattr(s, "stdout", "").strip() == "active"
 
 
+def load_saved_info():
+    """Datos de la instalación previa (dominio/puerto/etc.) o {}."""
+    if os.path.exists(INFO_FILE):
+        try:
+            with open(INFO_FILE) as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def stop_existing_server():
+    """Detiene el mdns-server actual (si corre) para liberar su puerto al
+    reinstalar. No desinstala; luego install lo vuelve a activar."""
+    run(["systemctl", "stop", "mdns-server"], capture=True)
+    run(["pkill", "-f", "mdns-server"], capture=True)
+    time.sleep(0.6)
+
+
 # -----------------------------
 # INSTALL
 # -----------------------------
@@ -284,9 +303,27 @@ def install_flow():
     print(f"{Color.CYAN} INSTALANDO MASTERDNS (MoraTech){Color.END}")
     print(f"{Color.CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{Color.END}\n")
     print(f" {Color.YELLOW}Nota:{Color.END} usa el MISMO dominio delegado (A+NS) que SlowDNS.")
-    print(f" {Color.YELLOW}MasterDNS y SlowDNS NO conviven en el :53 de esta VPS.{Color.END}\n")
+    print(f" {Color.YELLOW}En puerto 5353 convive con SlowDNS; en 53 no.{Color.END}\n")
 
-    domain = input(f" {Color.GREEN}Dominio del túnel (= DOMAIN, ej: v.tudominio.com): {Color.END}").strip()
+    # Datos de una instalación previa (para ofrecerlos como default = Enter reusa).
+    prev = load_saved_info()
+    dom_def = prev.get("domain")
+    try:
+        port_def = int(prev.get("port", 53))
+    except Exception:
+        port_def = 53
+
+    # Si ya está instalado, detener el server actual para poder REINSTALAR
+    # (si no, su propio socket ocuparía el puerto y la verificación fallaría).
+    if os.path.exists(UNIT_PATH) or prev:
+        print(f" {Color.YELLOW}Instalación previa detectada -> deteniéndola para reinstalar...{Color.END}")
+        stop_existing_server()
+        print(f"  {Color.GREEN}✓ Server anterior detenido (se reactiva al terminar){Color.END}\n")
+
+    dom_hint = f" [{dom_def}]" if dom_def else " (ej: v.tudominio.com)"
+    domain = input(f" {Color.GREEN}Dominio del túnel (= DOMAIN){dom_hint}: {Color.END}").strip()
+    if not domain:
+        domain = dom_def or ""
     if not domain:
         print(f"\n {Color.RED}✗ Dominio vacío. Abortando.{Color.END}")
         input("\n Presiona Enter...")
@@ -295,9 +332,9 @@ def install_flow():
     # Puerto UDP del túnel. 53 = modo normal (gratis en operadora, choca con SlowDNS).
     # Otro puerto (ej. 5353) = convive con SlowDNS en la MISMA VPS para PROBAR por
     # modo directo (resolver = IP:PUERTO). En el GEN pones mdnsResolvers = IP:PUERTO.
-    port_raw = input(f" {Color.GREEN}Puerto UDP del túnel [53] (5353 para convivir con SlowDNS): {Color.END}").strip()
+    port_raw = input(f" {Color.GREEN}Puerto UDP del túnel [{port_def}] (5353 para convivir con SlowDNS): {Color.END}").strip()
     if not port_raw:
-        port = 53
+        port = port_def
     elif port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
         port = int(port_raw)
     else:
