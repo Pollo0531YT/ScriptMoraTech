@@ -173,19 +173,33 @@ def write_key(key):
     os.chmod(KEY_FILE, 0o600)
 
 
-def save_info(domain, method, key, udp_host):
+def save_info(domain, method, key, udp_host, port=53):
     with open(INFO_FILE, "w") as f:
-        json.dump({"domain": domain, "method": method, "key": key, "udp_host": udp_host}, f, indent=2)
+        json.dump({"domain": domain, "method": method, "key": key,
+                   "udp_host": udp_host, "port": port}, f, indent=2)
     os.chmod(INFO_FILE, 0o600)
 
 
-def create_systemd_unit(domain, method, udp_host):
+def _port_owner(port):
+    """Proceso que escucha UDP :<port> público (0.0.0.0/::), o '' si libre.
+    Ignora el stub 127.0.0.53 (solo relevante para el 53)."""
+    r = run(["bash", "-c", f"ss -lunp 2>/dev/null | grep ':{port} ' || true"], capture=True)
+    out = getattr(r, "stdout", "") or ""
+    for line in out.splitlines():
+        if "127.0.0.53" in line:
+            continue
+        if f":{port} " in line:
+            return line.strip()
+    return ""
+
+
+def create_systemd_unit(domain, method, udp_host, port=53):
     # Bindea SOLO la IP pública si se detectó (evita chocar con 127.0.0.53 del stub
     # de systemd-resolved). Sin IP detectada -> bind 0.0.0.0 (requeriría liberar stub).
     host_flag = f" -udp-host {udp_host}" if udp_host else ""
     execstart = (f"{SERVER_BIN} -config {CONFIG_FILE} -domain {domain} "
                  f"-encryption-key-file {KEY_FILE} -data-encryption-method {method}"
-                 f"{host_flag} -udp-port 53 -protocol-type SOCKS5")
+                 f"{host_flag} -udp-port {port} -protocol-type SOCKS5")
     unit = f"""[Unit]
 Description=MasterDNS Server By MoraTech
 After=network.target
@@ -235,6 +249,22 @@ def install_flow():
         input("\n Presiona Enter...")
         return
 
+    # Puerto UDP del túnel. 53 = modo normal (gratis en operadora, choca con SlowDNS).
+    # Otro puerto (ej. 5353) = convive con SlowDNS en la MISMA VPS para PROBAR por
+    # modo directo (resolver = IP:PUERTO). En el GEN pones mdnsResolvers = IP:PUERTO.
+    port_raw = input(f" {Color.GREEN}Puerto UDP del túnel [53] (5353 para convivir con SlowDNS): {Color.END}").strip()
+    if not port_raw:
+        port = 53
+    elif port_raw.isdigit() and 1 <= int(port_raw) <= 65535:
+        port = int(port_raw)
+    else:
+        print(f"\n {Color.RED}✗ Puerto inválido. Abortando.{Color.END}")
+        input("\n Presiona Enter...")
+        return
+    if port != 53:
+        print(f"\n {Color.YELLOW}Puerto {port}: NO se toca el :53 ni systemd-resolved.{Color.END}")
+        print(f" {Color.YELLOW}Convive con SlowDNS. Úsalo en modo DIRECTO (mdnsResolvers = IP:{port}).{Color.END}")
+
     print(f"\n {Color.YELLOW}1) Dependencias...{Color.END}")
     need = [p for p in ("curl", "wget", "unzip") if not shutil.which(p)]
     if not need:
@@ -251,16 +281,25 @@ def install_flow():
             input("\n Presiona Enter...")
             return
 
-    print(f"\n {Color.YELLOW}2) Verificando puerto 53...{Color.END}")
+    print(f"\n {Color.YELLOW}2) Verificando puerto {port}...{Color.END}")
     udp_host = detect_public_ip()
     if udp_host:
         print(f"  {Color.GREEN}✓ Bindeará solo la IP pública {udp_host} (no toca el stub 127.0.0.53){Color.END}")
     else:
         print(f"  {Color.YELLOW}No se detectó IP pública; se usará 0.0.0.0 (puede requerir liberar el stub).{Color.END}")
-    if not liberar_puerto53():
-        input("\n Presiona Enter...")
-        return
-    print(f"  {Color.GREEN}✓ :53 disponible{Color.END}")
+    if port == 53:
+        if not liberar_puerto53():
+            input("\n Presiona Enter...")
+            return
+    else:
+        # Puerto alto: no se toca el 53. Solo avisar si ya está ocupado.
+        owner = _port_owner(port)
+        if owner:
+            print(f"  {Color.RED}✗ :{port} ya está ocupado por: {owner}{Color.END}")
+            print(f"  {Color.YELLOW}Elige otro puerto libre y reintenta.{Color.END}")
+            input("\n Presiona Enter...")
+            return
+    print(f"  {Color.GREEN}✓ :{port} disponible{Color.END}")
 
     print(f"\n {Color.YELLOW}3) Descargando server MasterDNS...{Color.END}")
     if not download_and_extract():
@@ -271,12 +310,12 @@ def install_flow():
 
     print(f"\n {Color.YELLOW}4) Escribiendo clave fija compartida...{Color.END}")
     write_key(MASTER_KEY)
-    save_info(domain, ENC_METHOD, MASTER_KEY, udp_host)
+    save_info(domain, ENC_METHOD, MASTER_KEY, udp_host, port)
     print(f"  {Color.GREEN}✓ Key escrita{Color.END}")
 
     print(f"\n {Color.YELLOW}5) Creando servicio systemd...{Color.END}")
     try:
-        create_systemd_unit(domain, ENC_METHOD, udp_host)
+        create_systemd_unit(domain, ENC_METHOD, udp_host, port)
         print(f"  {Color.GREEN}✓ Unit creada{Color.END}")
     except Exception as e:
         print(f"  {Color.RED}✗ Error creando unit: {e}{Color.END}")
@@ -295,7 +334,12 @@ def install_flow():
     print(f"   {Color.CYAN}mdnsDomains :{Color.END} {Color.GREEN}{domain}{Color.END}")
     print(f"   {Color.CYAN}mdnsKey     :{Color.END} {Color.GREEN}{MASTER_KEY}{Color.END}")
     print(f"   {Color.CYAN}mdnsEncMethod:{Color.END} {Color.GREEN}{ENC_METHOD}{Color.END} (XOR)")
-    print(f"   {Color.CYAN}mdnsResolvers:{Color.END} {Color.GREEN}(vacío = pool por defecto; o el DNS del operador){Color.END}")
+    if port == 53:
+        print(f"   {Color.CYAN}mdnsResolvers:{Color.END} {Color.GREEN}(vacío = pool por defecto; o el DNS del operador){Color.END}")
+    else:
+        ip_txt = udp_host if udp_host else "IP_DE_LA_VPS"
+        print(f"   {Color.CYAN}mdnsResolvers:{Color.END} {Color.GREEN}{ip_txt}:{port}{Color.END}  {Color.YELLOW}(DIRECTO obligatorio en puerto {port}){Color.END}")
+        print(f"   {Color.YELLOW}Nota: en puerto {port} NO hay modo recursivo (los resolvers públicos solo usan :53).{Color.END}")
     print_line()
     input("\n Presiona Enter...")
 
@@ -371,11 +415,16 @@ def menu_mdns():
                             info = json.load(f)
                     except Exception:
                         pass
+                _port = info.get("port", 53)
+                _host = info.get("udp_host") or "IP_DE_LA_VPS"
                 print_line()
                 print(f" {Color.CYAN}ServerIP flag :{Color.END} {Color.GREEN}mdns{Color.END}")
                 print(f" {Color.CYAN}mdnsDomains  :{Color.END} {Color.GREEN}{info.get('domain')}{Color.END}")
                 print(f" {Color.CYAN}mdnsKey      :{Color.END} {Color.YELLOW}{info.get('key')}{Color.END}")
                 print(f" {Color.CYAN}mdnsEncMethod:{Color.END} {Color.GREEN}{info.get('method')}{Color.END}")
+                print(f" {Color.CYAN}Puerto UDP   :{Color.END} {Color.GREEN}{_port}{Color.END}")
+                if _port != 53:
+                    print(f" {Color.CYAN}mdnsResolvers:{Color.END} {Color.GREEN}{_host}:{_port}{Color.END} {Color.YELLOW}(DIRECTO){Color.END}")
                 input(f"\n{Color.CYAN}Presiona Enter para volver...{Color.END}")
             elif choice == "4":
                 if os.path.exists(UNIT_PATH):
